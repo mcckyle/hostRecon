@@ -1,3 +1,8 @@
+#Filename: cpp.yml
+#Author: Kyle McColgan
+#Date: 2 October 2026
+#Description: This file contains the GitHub Actions workflow for testing hostRecon.
+
 name: C++ CI
 
 on:
@@ -12,17 +17,17 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
 
       - name: Set up CMake
-        uses: jwlawson/actions-setup-cmake@v1
+        uses: jwlawson/actions-setup-cmake@v2
         with:
-          cmake-version: '3.10'  # Specify the CMake version you need
+          cmake-version: '4.4.x'  #Specify the CMake version.
 
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpcap-dev  # Install libpcap for your tests
+          sudo apt-get install -y libpcap-dev  #Install libpcap.
 
       - name: Configure CMake
         run: |
@@ -38,4 +43,4 @@ jobs:
       - name: Run Tests
         run: |
           cd build
-          ctest --output-on-failure  # Run tests using CTest, this will automatically run your test executables
+          ctest --output-on-failure  #Run tests using CTest.

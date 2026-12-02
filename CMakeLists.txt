@@ -1,30 +1,41 @@
-cmake_minimum_required(VERSION 3.10)
-project(hostRecon)
+#File name: CMakeLists.txt
+#Author: Kyle McColgan
+#Date: 1 December 2026
+#Description: This file contains the build system config for hostRecon.
 
-set(CMAKE_CXX_STANDARD 11)
+cmake_minimum_required(VERSION 3.16)
+project(hostRecon
+VERSION 1.0.0
+DESCRIPTION "A lightweight C++ network discovery tool built with libpcap"
+LANGUAGES CXX
+)
 
-# Set the CMAKE_PREFIX_PATH if you need to specify where to find libraries
-set(CMAKE_PREFIX_PATH "/usr/local")
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Use pkg-config to find the pcap library
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(PCAP REQUIRED libpcap)
+include(CTest)
+find_package(PkgConfig REQUIRED) #Use pkg-config to find the pcap library.
+pkg_check_modules(PCAP REQUIRED IMPORTED_TARGET libpcap)
 
-# Include directories
-include_directories(${PCAP_INCLUDE_DIRS} include)
+add_library(hostReconLib src/hostReconLib.cpp) #Add the library that contains the core implementation.
 
-# Add the library that contains the core implementation
-add_library(hostReconLib src/hostReconLib.cpp)
+add_library(hostRecon::Lib ALIAS hostReconLib)
 
-# Create the main executable for the network scanner
+#Include directories.
+target_include_directories(hostReconLib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(hostReconLib PUBLIC PkgConfig::PCAP)
+target_compile_options(hostReconLib PRIVATE -Wall -Wextra -Wpedantic)
+
+#Create the main executable for the network scanner.
 add_executable(networkScanner src/networkScanner.cpp)
-target_link_libraries(networkScanner hostReconLib ${PCAP_LIBRARIES})
+target_link_libraries(networkScanner PRIVATE hostRecon::Lib)
+target_compile_options(networkScanner PRIVATE -Wall -Wextra -Wpedantic)
 
-# Add test executable for doctest, link it with hostReconLib
+if(BUILD_TESTING)
 add_executable(test_network_scanner tests/test_network_scanner.cpp)
-target_include_directories(test_network_scanner PRIVATE include)
-target_link_libraries(test_network_scanner hostReconLib ${PCAP_LIBRARIES})
-
-# Add testing capabilities
-enable_testing()
+target_link_libraries(test_network_scanner PRIVATE hostRecon::Lib)
+target_compile_options(test_network_scanner PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME test_network_scanner COMMAND test_network_scanner)
+
+endif()
