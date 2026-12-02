@@ -2,7 +2,7 @@
 //
 //    Filename:    hostReconLib.h
 //    Author:      Kyle D. McColgan (Saint Louis, MO)
-//    Date:        6 November 2025
+//    Date:        4 November 2026
 //    Description: This file contains the function declarations for the network scanner.
 //
 //****************************************************************************************
@@ -13,46 +13,78 @@
 #include <pcap/pcap.h>
 #include <netinet/in.h>
 
+#include <array>
+#include <cstdint>
+#include <cstddef>
+#include <string>
+#include <vector>
+
 //****************************************************************************************
 
-constexpr int MAX_HOSTS = 254;
+//Network and scanner limits.
+inline constexpr std::size_t MAX_HOSTS = 4094;
+inline constexpr std::size_t IPV4_ADDRESS_LENGTH = 16;
+inline constexpr std::size_t MAC_ADDRESS_LENGTH = 6;
+inline constexpr std::size_t ETHERNET_HEADER_LENGTH = 14;
+inline constexpr char NETWORK_INTERFACE[] = "enp34s0";
 
 //****************************************************************************************
 
+//Network interface information.
+struct NetworkInterfaceInfo
+{
+    in_addr ipv4Address{};
+    in_addr netmask{};
+    std::array<std::uint8_t, MAC_ADDRESS_LENGTH> macAddress{};
+    bool initialized = false;
+};
+
+//IPv4 network information.
+struct IPv4Network
+{
+    in_addr networkAddress{};
+    in_addr broadcastAddress{};
+    std::uint32_t prefixLength = 0;
+    std::uint32_t hostCount = 0;
+    bool initialized = false;
+};
+
+//Shared libpcap capture and transmission state.
 struct CaptureContext
 {
     pcap_t * captureSession = nullptr;
     pcap_t * sendSession = nullptr;
+    NetworkInterfaceInfo interfaceInfo{};
     in_addr destination{};
     bool result = false;
 
     CaptureContext() = default;
-    CaptureContext(pcap_t * cap, pcap_t * send)
-        : captureSession(cap), sendSession(send) {}
+    CaptureContext(pcap_t * capture, pcap_t * send) noexcept
+        : captureSession(capture), sendSession(send) {}
 };
 
 //****************************************************************************************
 
-// Utility and validation.
-bool isValidIPAddress(const char * ip) noexcept;
-unsigned short computeChecksum(void * data, int length) noexcept;
-void intToCharArray(int num, char * buffer) noexcept;
-void filterSpecialChars(const char * address, char * filtered) noexcept;
+//Network discovery and IPv4 subnet calculations.
+bool discoverNetworkInterface(const char * interfaceName, NetworkInterfaceInfo & info, std::string & error);
+bool deriveIPv4Network(const in_addr & address, const in_addr & netmask, IPv4Network & network, std::string & error);
+bool parseIPv4Cidr(const char * cidr, IPv4Network & network, std::string & error);
 
-// Host list management.
-void copyAddr(char (*hostList)[16], const char * source, int index) noexcept;
-bool inList(const char* address, char (*hostList)[16], int listSize) noexcept;
-void displayHostList(char (*hostList)[16], int numHosts) noexcept;
+//Input and packet utilities.
+bool isValidIPAddress(const char * address) noexcept;
+std::uint16_t computeChecksum(const void * data, std::size_t length) noexcept;
 
-// Core scanning logic.
-bool pingSweep(char (&destination)[16], CaptureContext & context);
-void getHosts(char (*hostList)[16], int & numHosts, CaptureContext & context);
+//Network scanning.
+bool pingSweep(const std::string & destination, CaptureContext & context);
+std::vector<std::string> getHosts(const IPv4Network & network, CaptureContext & context);
+
+//libpcap callbacks.
 void callBack(u_char * user, const pcap_pkthdr * header, const u_char * packet);
+void arpCallBack(u_char * user, const pcap_pkthdr * header, const u_char * packet);
 
-// Miscellaneous utilities.
-bool resolveMAC(const char * targetIP, CaptureContext & context, uint8_t out_mac[6], int timeout_ms = 2000);
-void openNetworkInterface();
-void extractDeviceInfo(const u_char * packet, char (&source)[16], char(&destination)[16]);
+//ARP and packet utilities.
+bool resolveMAC(const char * targetIP, CaptureContext & context, std::array<std::uint8_t, MAC_ADDRESS_LENGTH> & outMac, int timeout_ms = 2000);
+bool extractDeviceInfo(const u_char * packet, std::size_t packetLength, char (&source)[IPV4_ADDRESS_LENGTH], char(&destination)[IPV4_ADDRESS_LENGTH]) noexcept;
 
 //****************************************************************************************
 

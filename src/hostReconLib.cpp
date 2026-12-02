@@ -2,91 +2,370 @@
 //
 //    Filename:    hostReconLib.cpp
 //    Author:      Kyle D. McColgan (Saint Louis, MO)
-//    Date:        6 November 2025
-//    Description: CLI based networking utility for local network host enumeration.
+//    Date:        9 November 2026
+//    Description: CLI networking utility for LAN-based host enumeration.
 //
 //****************************************************************************************
 
 #include "hostReconLib.h"
 
+#include <arpa/inet.h>
+#include <netinet/ether.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
-#include <netinet/ether.h>
-#include <arpa/inet.h>
-#include <cstring>
-#include <cstdlib>
-#include <chrono>
-#include <thread>
 
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <poll.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
-using namespace std;
+#include <memory>
+#include <thread>
+#include <system_error>
+
+namespace
+{
+    constexpr std::size_t IPV4_MIN_HEADER_LENGTH = 20;
+    constexpr std::size_t ICMP_HEADER_LENGTH = 8;
+    constexpr int INTER_HOST_DELAY_MS = 50;
+    constexpr int ARP_ATTEMPTS = 2;
+
+    constexpr std::uint16_t ARP_HARDWARE_ETHERNET = 1;
+    constexpr std::uint16_t ARP_PROTOCOL_IPV4 = ETH_P_IP;
+    constexpr std::uint16_t ARP_REQUEST = 1;
+    constexpr std::uint16_t ARP_REPLY = 2;
+
+    constexpr std::uint16_t ICMP_IDENTIFIER = 1234;
+    constexpr std::uint16_t ICMP_SEQUENCE = 1;
+
+    constexpr std::uint32_t MIN_SCAN_PREFIX = 20;
+    constexpr std::uint32_t MAX_SCAN_PREFIX = 30;
+
+    //Automatically close file descriptors.
+    class UniqueFileDescriptor
+    {
+      public:
+          explicit UniqueFileDescriptor(int descriptor) noexcept
+            : descriptor_(descriptor)
+          {
+
+          }
+
+          ~UniqueFileDescriptor()
+          {
+              if (descriptor_ != -1)
+              {
+                  close(descriptor_);
+              }
+          }
+
+          UniqueFileDescriptor(const UniqueFileDescriptor &) = delete;
+          UniqueFileDescriptor & operator = (const UniqueFileDescriptor &) = delete;
+
+          int get() const noexcept
+          {
+              return descriptor_;
+          }
+
+    private:
+        int descriptor_;
+    };
+
+    //Construct a validated IPv4 network.
+    bool buildIPv4Network(std::uint32_t address, std::uint32_t prefixLength, IPv4Network & network, std::string & error)
+    {
+        network = {};
+        error.clear();
+
+        if ((prefixLength < MIN_SCAN_PREFIX) || (prefixLength > MAX_SCAN_PREFIX))
+        {
+            error = "The scan prefix must be between /20 and /30!";
+            return false;
+        }
+
+        const std::uint32_t mask = 0xFFFFFFFFu << (32 - prefixLength);
+        const std::uint32_t networkAddress = address & mask;
+        const std::uint32_t broadcastAddress = networkAddress | ~mask;
+        const std::uint32_t hostCount = broadcastAddress - networkAddress - 1;
+
+        if (hostCount > MAX_HOSTS)
+        {
+            error = "The requested network exceeds the scan limit!";
+            return false;
+        }
+
+        network.networkAddress.s_addr = htonl(networkAddress);
+        network.broadcastAddress.s_addr = htonl(broadcastAddress);
+        network.prefixLength = prefixLength;
+        network.hostCount = hostCount;
+        network.initialized = true;
+
+        return true;
+    }
+
+    bool hasPacketBytes(const pcap_pkthdr * header, std::size_t requiredLength) noexcept
+    {
+        return (header) && ((header->caplen) >= requiredLength);
+    }
+
+    //Validate an Ethernet frame and extract its header.
+    bool extractEthernetHeader(const u_char * packet, const pcap_pkthdr * header, ethhdr & ethernet) noexcept
+    {
+        if ((!packet) || (!hasPacketBytes(header, sizeof(ethernet))))
+        {
+            return false;
+        }
+
+        std::memcpy(&ethernet, packet, sizeof(ethernet));
+
+        return true;
+    }
+
+    //Automatically restore the original libpcap blocking mode.
+    class PcapBlockingModeGuard
+    {
+      public:
+          explicit PcapBlockingModeGuard(pcap_t * session) noexcept
+            : session_(session)
+          {
+
+          }
+
+          ~PcapBlockingModeGuard()
+          {
+              if (session_)
+              {
+                char errorBuffer[PCAP_ERRBUF_SIZE]{};
+                pcap_setnonblock(session_, 0, errorBuffer);
+              }
+          }
+
+          PcapBlockingModeGuard(const PcapBlockingModeGuard &) = delete;
+          PcapBlockingModeGuard & operator = (const PcapBlockingModeGuard &) = delete;
+
+      private:
+          pcap_t * session_;
+    };
+}
 
 //****************************************************************************************
 
-/**
- * @brief Copies a source IP address into a specific index of the host list.
- *
- * This function takes a source IP address string and copies it into a specified
- * index within the provided host list. The host list is expected to hold strings
- * of fixed size (16 bytes per entry) to store IPv4 addresses.
- *
- * @param hostList A 2D character array where each row represents an IPv4 address.
- *                 Each entry must be at least 16 bytes long to accommodate the
- *                 null-terminated string of the address.
- * @param source   A null-terminated C-string containing the source IP address to copy.
- * @param index    The index within hostList to which the source address will be copied.
- *
- * @pre  The `index` must be a valid index within `hostList`, and the `source` must
- *       be a valid null-terminated string representing an IPv4 address.
- * @post The `hostList` at the specified `index` will contain the copied IP address
- *       from the `source` parameter, ensuring null termination.
- */
-
-void copyAddr(char (*hostList)[16], const char * source, int index) noexcept
+bool discoverNetworkInterface(const char * interfaceName, NetworkInterfaceInfo & info, std::string & error)
 {
-    if ( ( ! source) || (index < 0) || (index >= MAX_HOSTS) )
+    info = {};
+    error.clear();
+
+    if ((!interfaceName) || (interfaceName[0] == '\0'))
     {
-        return;
+        error = "A network interface name is required.";
+        return false;
     }
 
-    //cout << "Copying " << adrLen << " chars to list at index: " << index << endl;
+    if (std::strlen(interfaceName) >= IFNAMSIZ)
+    {
+        error = "The network interface name is too long.";
+        return false;
+    }
 
-    strncpy(hostList[index], source, 15);
-    hostList[index][15] = '\0';
+    UniqueFileDescriptor socketFd(socket(AF_INET, SOCK_DGRAM, 0));
 
-    cout << "\n[INFO] Host list updated.\n";
+    if (socketFd.get() == -1)
+    {
+        error = std::string("Could not open an interface socket: ")
+              + std::strerror(errno);
+        return false;
+    }
+
+    ifreq request{};
+
+    std::memcpy(request.ifr_name, interfaceName, std::strlen(interfaceName) + 1);
+
+    NetworkInterfaceInfo discovered{};
+
+    //Retrieve the IPv4 address.
+    if (ioctl(socketFd.get(), SIOCGIFADDR, &request) == -1)
+    {
+        error = std::string("Could not retrieve the IPv4 address for ")
+              + interfaceName + ": " + std::strerror(errno);
+        return false;
+    }
+
+    sockaddr_in address{};
+    std::memcpy(&address, &request.ifr_addr, sizeof(address));
+
+    if (address.sin_family != AF_INET)
+    {
+        error = std::string("Interface ") + interfaceName
+              + " does not have an IPv4 address.";
+        return false;
+    }
+
+    discovered.ipv4Address = address.sin_addr;
+
+    //Retrieve the IPv4 netmask.
+    if (ioctl(socketFd.get(), SIOCGIFNETMASK, &request) == -1)
+    {
+        error = std::string("Could not retrieve the IPv4 netmask for ")
+              + interfaceName + ": " + std::strerror(errno);
+        return false;
+    }
+
+    sockaddr_in netmask{};
+    std::memcpy(&netmask, &request.ifr_netmask, sizeof(netmask));
+
+    if (netmask.sin_family != AF_INET)
+    {
+        error = std::string("Interface ") + interfaceName
+              + " does not have a valid IPv4 netmask.";
+        return false;
+    }
+
+    discovered.netmask = netmask.sin_addr;
+
+    //Retrieve the hardware address.
+    if (ioctl(socketFd.get(), SIOCGIFHWADDR, &request) == -1)
+    {
+        error = std::string("Could not retrieve the hardware address for ")
+              + interfaceName + ": " + std::strerror(errno);
+        return false;
+    }
+
+    if (request.ifr_hwaddr.sa_family != ARPHRD_ETHER)
+    {
+        error = std::string("Interface ") + interfaceName
+              + " does not use Ethernet hardware addressing.";
+        return false;
+    }
+
+    std::memcpy(discovered.macAddress.data(), request.ifr_hwaddr.sa_data, MAC_ADDRESS_LENGTH);
+    discovered.initialized = true;
+    info = discovered;
+
+    return true;
+}
+
+//****************************************************************************************
+
+bool deriveIPv4Network(const in_addr & address, const in_addr & netmask, IPv4Network & network, std::string & error)
+{
+    const std::uint32_t addressHostOrder = ntohl(address.s_addr);
+    const std::uint32_t maskHostOrder = ntohl(netmask.s_addr);
+
+    network = {};
+    error.clear();
+
+    //A valid IPv4 netmask consists of contiguous leading one bits.
+    bool encounteredZero = false;
+    std::uint32_t prefixLength = 0;
+
+    //Verify that the netmask contains contiguous leading one bits.
+    for (int bit = 31; bit >= 0; --bit)
+    {
+        const bool isSet = (maskHostOrder & (1u << bit)) != 0;
+
+        if (isSet)
+        {
+            if (encounteredZero)
+            {
+                error = "The interface has a non-contiguous IPv4 netmask!";
+                return false;
+            }
+
+            ++prefixLength;
+        }
+        else
+        {
+            encounteredZero = true;
+        }
+    }
+
+    return buildIPv4Network(addressHostOrder, prefixLength, network, error);
+}
+
+//****************************************************************************************
+
+bool parseIPv4Cidr(const char * cidr, IPv4Network & network, std::string & error)
+{
+    network = {};
+    error.clear();
+
+    if ((!cidr) || (cidr[0] == '\0'))
+    {
+        error = "A CIDR range is required!";
+        return false;
+    }
+
+    const char * separator = std::strchr(cidr, '/');
+
+    if ((!separator) || (separator == cidr) || (separator[1] == '\0') || (std::strchr(separator + 1, '/') != nullptr))
+    {
+        error = "Use CIDR notation, for example 192.168.1.0/24.";
+        return false;
+    }
+
+    const std::string addressText(cidr, static_cast<std::size_t>(separator - cidr));
+    const char * prefixText = separator + 1;
+    const char * prefixEnd = prefixText + std::strlen(prefixText);
+    std::uint32_t prefixLength = 0;
+
+    const auto [end, status] = std::from_chars(prefixText, prefixEnd, prefixLength);
+
+    if ((status != std::errc{}) || (end != prefixEnd) || (prefixLength < MIN_SCAN_PREFIX) || (prefixLength > MAX_SCAN_PREFIX))
+    {
+        error = "The CIDR prefix must be between /20 and /30!";
+        return false;
+    }
+
+    in_addr address{};
+
+    if (inet_pton(AF_INET, addressText.c_str(), &address) != 1)
+    {
+        error = "The CIDR address is not a valid IPv4 address!";
+        return false;
+    }
+
+    return buildIPv4Network(ntohl(address.s_addr), prefixLength, network, error);
 }
 
 //****************************************************************************************
 
 /**
- * @brief Converts an integer to a null-terminated character array.
+ * @brief Validates if a given string is a valid IPv4 address.
  *
- * This function converts a given integer into its string representation and
- * stores it in the provided character buffer. The resulting string will be
- * null-terminated.
+ * This function checks whether the input string (`address`) conforms to the standard
+ * IPv4 address format, consisting of four octets (each between 0 and 255) separated by periods.
+ * It performs basic checks for the correct number of octets and ensures each octet is within the valid range.
  *
- * @param num    The integer value to convert.
- * @param buffer A pointer to a character array where the resulting string
- *               representation of the integer will be stored. The buffer must
- *               be large enough to hold the resulting string, including the
- *               null-terminator.
+ * @param address A pointer to the null-terminated string representing the IP address to be validated.
  *
- * @pre  The `buffer` must be a valid pointer to a character array with enough
- *       space to store the string representation of `num` and the null-terminator.
- * @post The `buffer` will contain the null-terminated string representation
- *       of the input integer `num`.
+ * @return `true` if the `address` is a valid IPv4 address, otherwise `false`.
+ *
+ * @pre  `address` must point to a valid, null-terminated string.
+ * @post The function returns `true` if the string is a valid IPv4 address, or `false` otherwise.
+ *
+ * @note This function performs a basic validation of the IPv4 format but does not
+ *       handle edge cases like addresses with leading zeros or malformed segments.
  */
 
-void intToCharArray(int num, char * buffer) noexcept
+bool isValidIPAddress(const char * address) noexcept
 {
-    //Write decimal string for 0..255.
-    if ( ! buffer)
+    if ((!address) || (address[0] == '\0'))
     {
-        return;
+        return false;
     }
 
-    snprintf(buffer, 4, "%d", num);
+    in_addr parsedAddress{};
+    return inet_pton(AF_INET, address, &parsedAddress) == 1;
 }
 
 //****************************************************************************************
@@ -109,312 +388,34 @@ void intToCharArray(int num, char * buffer) noexcept
  * @post The function returns the computed checksum based on the provided data buffer.
  */
 
-unsigned short computeChecksum(void * data, int length) noexcept
+std::uint16_t computeChecksum(const void * data, std::size_t length) noexcept
 {
-    auto * buffer = static_cast<unsigned short *>(data);
-    unsigned long sum = 0;
-    unsigned short result;
-
-    while (length > 1)
+    if ((!data) || (length == 0))
     {
-        sum += *buffer++;
+        return 0;
+    }
+
+    const auto * bytes = static_cast<const std::uint8_t *>(data);
+
+    std::uint32_t sum = 0;
+    while (length >= 2)
+    {
+        sum += (static_cast<std::uint32_t>(bytes[0]) << 8) | static_cast<std::uint32_t>(bytes[1]);
+        bytes += 2;
         length -= 2;
     }
 
     if (length == 1)
     {
-        sum += *reinterpret_cast<unsigned char*>(buffer);
+        sum += static_cast<std::uint32_t>(bytes[0]) << 8;
     }
 
-    sum = (sum >> 16) + (sum & 0xFFFF);
-    sum += (sum >> 16);
-    result = static_cast<unsigned short>(~sum);
-
-    return result;
-}
-
-//****************************************************************************************
-
-/**
- * @brief Processes packets captured by `pcap_dispatch` during a network scan.
- *
- * This function is a callback invoked by `pcap_dispatch` for each captured packet.
- * It processes the packet's metadata and raw data, performing any necessary analysis
- * or validation. The callback is provided with a user-defined context for managing
- * state or passing additional data.
- *
- * @param user       A user-defined data pointer passed by `pcap_dispatch`. In this
- *                   implementation, it is a pointer to a `context` object that contains
- *                   relevant state information for the network scan.
- * @param header     A pointer to the packet header structure (`pcap_pkthdr`)
- *                   containing metadata about the captured packet, such as its
- *                   length, captured length, and timestamp.
- * @param packet  A pointer to the raw packet data captured by `pcap_dispatch`.
- *                   This includes the packet's payload and headers (e.g., Ethernet, IP, etc.).
- *
- * @pre  The `user`, `pkthdr`, and `capPacket` pointers must all be valid. The `user`
- *       parameter must point to a properly initialized `context` object. The `packet`
- *       buffer must contain at least `pkthdr->caplen` bytes.
- * @post The captured packet is processed as defined by the implementation. Any
- *       resulting data or state changes should be managed through the `context` object
- *       or other defined structures.
- *
- * @note This function is called repeatedly by `pcap_dispatch` until either the
- *       specified packet limit is reached or an error occurs.
- */
-
-void callBack(u_char * user, const pcap_pkthdr * header, const u_char * packet)
-{
-    if ( ( ! user) || ( ! packet) )
+    while (sum >> 16)
     {
-        return;
+        sum = (sum & 0xFFFFu) + (sum >> 16);
     }
 
-    auto * context = reinterpret_cast<CaptureContext*>(user);
-    context->result = false;
-
-    constexpr int ETH_HDR_LEN = 14;
-    const auto * ipHeader = reinterpret_cast<const ip *>(packet + ETH_HDR_LEN); //Skip Ethernet header...
-
-    if (ipHeader->ip_p != IPPROTO_ICMP)
-    {
-        return;
-    }
-
-    char sourceStr[INET_ADDRSTRLEN]{};
-    char destStr[INET_ADDRSTRLEN]{};
-    char targetStr[INET_ADDRSTRLEN]{};
-
-    inet_ntop(AF_INET, &ipHeader->ip_src, sourceStr, sizeof(sourceStr));
-    inet_ntop(AF_INET, &ipHeader->ip_dst, destStr, sizeof(destStr));
-    inet_ntop(AF_INET, &context->destination, targetStr, sizeof(targetStr));
-
-    //Uncomment line below for debugging purposes:
-    //cout << "Captured packet from: " << sourceStr << " to " << destStr << endl;
-
-    if (strcmp(sourceStr, targetStr) != 0)
-    {
-        return;
-    }
-
-    int ipHeaderLen = ipHeader->ip_hl * 4;
-    const auto * icmpHeader = reinterpret_cast<const icmphdr *>(packet + ETH_HDR_LEN + ipHeaderLen);
-
-    if ( (icmpHeader->type) == (ICMP_ECHOREPLY) )
-    {
-        cout << "Reply from " << sourceStr << '\n';
-        context->result = true;
-        pcap_breakloop(context->captureSession);
-    }
-}
-
-//****************************************************************************************
-
-#pragma pack(push, 1)
-struct arp_hdr
-{
-    uint16_t htype; //Hardware type (1 = Ethernet).
-    uint16_t ptype; //Protocol type (0x0800 = IPv4).
-    uint8_t hlen; //Hardware size (6).
-    uint8_t plen; //Protocol size (4).
-    uint16_t oper; //Opcode (1 = request, 2 = reply).
-    uint8_t sha[6]; //Sender hardware address.
-    uint8_t spa[4]; //Sender protocol address.
-    uint8_t tha[6]; //Target hardware address.
-    uint8_t tpa[4]; //Target protocol address.
-};
-#pragma pack(pop)
-
-struct ArpResolveContext
-{
-    in_addr_t targetAddr; //Network-order 32-bit.
-    uint8_t * out_mac; //Pointer to 6-byte output buffer.
-    bool found;
-    pcap_t * capture;
-};
-
-/**
- * @brief Callback function invoked by libpcap for each captured packet.
- *
- * This function inspects incoming packets, filters for ARP replies,
- * and checks whether the sender protocol address (SPA) matches the
- * current target host being resolved. If a match is found, it copies
- * the sender hardware address (SHA) into the CaptureContext result field
- * and marks the resolution as complete.
- *
- * @param user       A pointer to a CaptureContext structure containing
- *                   session data and the expected target address.
- * @param header     The pcap_pkthdr structure containing packet metadata.
- * @param packet     The raw packet data captured by libpcap.
- *
- * @pre  The CaptureContext pointer (user) must be non-null and initalized.
- * @pre The pcap capture session must have an active filter for ARP or ICMP.
- *
- * @post If an ARP reply matches the target IP, the target's MAC address
- *       is stored in context->result, and context->resolved is set to true.
- *
- * @note This function ignores all non-ARP packets and mismatched ARP replies.
- * @note Uses memcpy() to safely extract the sender protocol address (SPA).
- */
-
-void arpCallBack(u_char * user, const pcap_pkthdr * header, const u_char * packet)
-{
-    if ( ( ! user) || ( ! packet) )
-    {
-        return;
-    }
-
-    auto * context = reinterpret_cast<ArpResolveContext*>(user);
-
-    //Expect: Ethernet header (14) + ARP header.
-    const int ETH_HDR_LEN = 14;
-    const struct ethhdr * eth = reinterpret_cast<const struct ethhdr*>(packet);
-
-    //Check ethertype == ARP.
-    if (ntohs(eth->h_proto) != ETH_P_ARP)
-    {
-        return;
-    }
-
-    const arp_hdr * arp = reinterpret_cast<const arp_hdr*>(packet + ETH_HDR_LEN);
-
-    //Check it's an ARP reply.
-    if (ntohs(arp->oper) != 2)
-    {
-        return;
-    }
-
-    //Compare sender protocol address (tpa) to our requested target.
-    uint32_t spa;
-    memcpy(&spa, arp->spa, 4);
-
-    if (spa != context->targetAddr)
-    {
-        return;
-    }
-
-    //Found it: copy sender hardware address (sha) to out_mac.
-    memcpy(context->out_mac, arp->sha, 6);
-    context->found = true;
-
-    //Break out of pcap_loop().
-    if (context->capture)
-    {
-        pcap_breakloop(context->capture);
-    }
-}
-
-/**
- * @brief Resolves the MAC address of a given IPv4 host using ARP requests.
- *
- * This function sends an ARP request targeting the specified IPv4 address
- * and waits for a reply within a given timeout. It captures incoming ARP
- * responses via pcap and uses arpCallBack() to process them. On success,
- * the target host's MAC address is written into the provided buffer.
- *
- * @param targetIP   The IPv4 address (in network byte order) to resolve.
- * @param context    A reference to a CaptureContext structure containing both
- *                   the send and capture sessions and the target IP address.
- * @param out_mac    Output buffer (6 bytes) to receive the resolved MAC address.
- * @param timeout_ms
- *
- * @return true if the MAC address was successfully resolved; false otherwise.
- *
- * @pre context.captureSession and context.sendSession must both be valid
- *      pcap_t * handles opened on the same network interface.
- * @pre targetIP must be within the same subnet as the capture interface.
- *
- * @post On success, targetMAC contains the hardware address corresponding
- *       to targetIP, and context.result is updated with the same value.
- *
- * @note This function performs direct ARP resolution and does not reply on
- *       the system ARP cache. It uses pcap_inject() for sending raw packets.
- * @note Timeouts or missing responses will result in a false return value.
- */
-
-bool resolveMAC(const char * targetIP, CaptureContext & context, uint8_t out_mac[6], int timeout_ms)
-{
-    if ( (!targetIP) || (!context.sendSession) || (!context.captureSession) || (!out_mac) )
-    {
-        return false;
-    }
-
-    // LOCAL settings - plan to replace with auto-detect later...
-    const uint8_t LOCAL_MAC[6] = {0x00, 0xD8, 0x61, 0xAB, 0x11, 0x03};
-    const char LOCAL_IP_STR[] = "192.168.1.110"; // Must match the capture local IP.
-
-    // Prepare addresses.
-    in_addr target_in;
-    if (inet_pton(AF_INET, targetIP, &target_in) != 1)
-    {
-        return false;
-    }
-
-    in_addr local_in;
-    if (inet_pton(AF_INET, LOCAL_IP_STR, &local_in) != 1)
-    {
-        return false;
-    }
-
-    // Build Ethernet (broadcast) + ARP request.
-    const int ETH_LEN = sizeof(struct ethhdr);
-    const int ARP_LEN = sizeof(arp_hdr);
-    const int PKT_LEN = ETH_LEN + ARP_LEN;
-    unsigned char packet [PKT_LEN];
-    memset(packet, 0, PKT_LEN);
-
-    // Ethernet header: dest = broadcast, src = local, protocol = ARP.
-    struct ethhdr eth;
-    memset(&eth, 0, sizeof(eth));
-    memset(eth.h_dest, 0xff, ETH_ALEN);
-    memcpy(eth.h_source, LOCAL_MAC, 6);
-    eth.h_proto = htons(ETH_P_ARP);
-    memcpy(packet, &eth, sizeof(eth));
-
-    // ARP header: request.
-    arp_hdr arp;
-    arp.htype = htons(1); //Ethernet.
-    arp.ptype = htons(ETH_P_IP); //IPv4.
-    arp.hlen = 6;
-    arp.plen = 4;
-    arp.oper = htons(1); //ARP request.
-    memcpy(arp.sha, LOCAL_MAC, 6); //Our MAC.
-    memcpy(arp.spa, &local_in.s_addr, 4); //Our IP address (in network order).
-    memset(arp.tha, 0x00, 6); //Target MAC = currently unknown.
-    memcpy(arp.tpa, &target_in.s_addr, 4); //Target IP address.
-
-    memcpy(packet + ETH_LEN, &arp, sizeof(arp));
-
-    // Setup the context for callbacks.
-    ArpResolveContext arc{};
-    arc.targetAddr = target_in.s_addr; //In network byte order.
-    arc.out_mac = out_mac;
-    arc.found = false;
-    arc.capture = context.captureSession;
-
-    // Send the ARP request (try a couple of times).
-    const int numTries = 2;
-    for (int attempt = 0; (attempt < numTries) && ( ! arc.found); ++ attempt)
-    {
-        //pcap_dispatch(context.captureSession, 0, nullptr, nullptr);
-        if (pcap_inject(context.sendSession, packet, PKT_LEN) == -1)
-        {
-            cerr << "[ERROR] resolveMAC: pcap_inject(): " << pcap_geterr(context.sendSession) << endl;
-            return false;
-        }
-
-        // Wait for a reply using pcap_dispatch. It will return when arpCallBack calls pcap_breakloop.
-        // Use a small number of packets; pcap_dispatch respects the capture session timeout set above.
-        int rc = pcap_dispatch(context.captureSession, -1, arpCallBack, reinterpret_cast<u_char*>(&arc));
-        if (rc == -1)
-        {
-            // error; continue to next attempt.
-        }
-
-        //If arc.found is set, we have found the MAC.
-    }
-
-    return arc.found;
+    return static_cast<std::uint16_t>(~sum);
 }
 
 //****************************************************************************************
@@ -451,111 +452,113 @@ bool resolveMAC(const char * targetIP, CaptureContext & context, uint8_t out_mac
  * @see `getHosts()` for an example of how this function is used in a scanning loop.
  */
 
-bool pingSweep(char (&destination)[16], CaptureContext & context)
+bool pingSweep(const std::string & destination, CaptureContext & context)
 {
-    bool result = false;
+    in_addr targetAddress{};
 
-    if ( (!context.sendSession) || (!context.captureSession) )
+    if ((!context.sendSession) || (!context.captureSession) || (!context.interfaceInfo.initialized))
     {
         return false;
     }
 
-    // Initialize the destination IP in the context struct.
-    inet_pton(AF_INET, destination, &context.destination);
-
-    // Resolve the destination MAC address with ARP.
-    uint8_t targetMAC[6]{};
-    cout << "[INFO] Resolving MAC for: " << destination << "...\n";
-
-    if ( ! resolveMAC(destination, context, targetMAC, 1000))
+    //Initialize the destination IP in the context struct.
+    if (inet_pton(AF_INET, destination.c_str(), &targetAddress) != 1)
     {
-        cout << "[WARN] Failed to resolve the MAC address for: " << destination
-             << ". Skipping host.\n";
+        return false;
+    }
+
+    context.destination = targetAddress;
+    context.result = false;
+
+    //Resolve the destination's Ethernet address.
+    std::array<std::uint8_t, MAC_ADDRESS_LENGTH> targetMac{};
+    std::cout << "[INFO] Resolving MAC for: " << destination << "...\n";
+
+    if (!resolveMAC(destination.c_str(), context, targetMac))
+    {
+        std::cout << "[WARN] Could not resolve "
+                  << destination
+                  << ". Skipping host.\n";
 
         return false;
     }
 
-    cout << "[OK] MAC address resolved for: " << destination << ": ";
-    for (int i = 0; i < 6; ++ i)
+    std::cout << "[OK] MAC " << destination << ": ";
+    for (std::size_t i = 0; i < targetMac.size(); ++i)
     {
-        printf("%02X%s", targetMAC[i], (i < 5 ? ":" : ""));
+        std::printf("%02X%s", targetMac[i], i + 1 < targetMac.size() ? ":" : "");
     }
-    cout << "\n";
+    std::cout << '\n';
 
-    //Build the ethernet + IP + ICMP without payload.
-    unsigned char myPacket[sizeof(struct ethhdr) + sizeof(struct ip) + sizeof(struct icmphdr)]; memset(myPacket, 0, sizeof(myPacket));
+    //Prepare the Ethernet header.
+    ethhdr ethernet{};
+    std::memcpy(ethernet.h_dest, targetMac.data(), targetMac.size()); // Use the resolved MAC address here.
+    std::memcpy(ethernet.h_source, context.interfaceInfo.macAddress.data(), context.interfaceInfo.macAddress.size());
+    ethernet.h_proto = htons(ETH_P_IP); // Protocol type for IP.
 
-    // Fill in the Ethernet header.
-    struct ethhdr ethHdr;
-    memset(&ethHdr, 0, sizeof(ethHdr));
-    memcpy(ethHdr.h_dest, targetMAC, 6); // Use the resolved MAC address here.
-    ethHdr.h_source[0] = 0x00; // Set your own MAC address.
-    ethHdr.h_source[1] = 0xD8;
-    ethHdr.h_source[2] = 0x61;
-    ethHdr.h_source[3] = 0xAB;
-    ethHdr.h_source[4] = 0x11;
-    ethHdr.h_source[5] = 0x03;
-    ethHdr.h_proto = htons(ETH_P_IP); // Protocol type for IP.
+    //Prepare the IPv4 header.
+    ip ipHeader{};
+    ipHeader.ip_hl = 5; // Header length.
+    ipHeader.ip_v = 4; // IP version.
+    ipHeader.ip_tos = 0; // Type of service.
+    ipHeader.ip_len = htons(sizeof(ip) + sizeof(icmphdr)); // Total length.
+    ipHeader.ip_id = htons(54321); // Identification.
+    ipHeader.ip_off = 0; // Fragment Offset.
+    ipHeader.ip_ttl = 64; // Time to live.
+    ipHeader.ip_p = IPPROTO_ICMP; // Protocol (ICMP).
 
-    // Fill in the IP header.
-    struct ip ipHdr;
-    memset(&ipHdr, 0, sizeof(ipHdr));
-    ipHdr.ip_hl = 5; // Header length.
-    ipHdr.ip_v = 4; // IP version.
-    ipHdr.ip_tos = 0; // Type of service.
-    ipHdr.ip_len = htons(sizeof(struct ip) + sizeof(struct icmphdr)); // Total length.
-    ipHdr.ip_id = htons(54321); // Identification.
-    ipHdr.ip_off = 0; // Fragment Offset.
-    ipHdr.ip_ttl = 64; // Time to live.
-    ipHdr.ip_p = IPPROTO_ICMP; // Protocol (ICMP).
-    ipHdr.ip_sum = 0; // Checksum
-    inet_pton(AF_INET, "192.168.1.110", &ipHdr.ip_src); // Choose the correct local IP.
-    inet_pton(AF_INET, destination, &ipHdr.ip_dst); // Destination IP.
-    ipHdr.ip_sum = computeChecksum(&ipHdr, sizeof(ipHdr)); // Calculate checksum.
+    ipHeader.ip_src = context.interfaceInfo.ipv4Address;
+    ipHeader.ip_dst = targetAddress;
 
-    // Fill in the ICMP header.
-    struct icmphdr icmpHdr;
-    memset(&icmpHdr, 0, sizeof(struct icmphdr));
-    icmpHdr.type = ICMP_ECHO; // ICMP Echo request type.
-    icmpHdr.code = 0; // Code.
-    icmpHdr.un.echo.id = htons(1234); // Identifier.
-    icmpHdr.un.echo.sequence = htons(1); // Sequence number.
-    icmpHdr.checksum = 0; // Checksum.
-    icmpHdr.checksum = computeChecksum(&icmpHdr, sizeof(icmpHdr)); // Calculate checksum.
+    ipHeader.ip_sum = 0; // Checksum
+    ipHeader.ip_sum = htons(computeChecksum(&ipHeader, sizeof(ipHeader))); // Calculate checksum.
 
-    // Construct the full packet by combining the headers.
-    memcpy(myPacket, &ethHdr, sizeof(ethHdr));
-    memcpy(myPacket + sizeof(ethHdr), &ipHdr, sizeof(ipHdr));
-    memcpy(myPacket + sizeof(ethHdr) + sizeof(ipHdr), &icmpHdr, sizeof(icmpHdr));
+    //Prepare the ICMP Echo request.
+    icmphdr icmpHeader{};
+    icmpHeader.type = ICMP_ECHO; // ICMP Echo request type.
+    icmpHeader.code = 0; // Code.
+    icmpHeader.un.echo.id = htons(ICMP_IDENTIFIER); // Identifier.
+    icmpHeader.un.echo.sequence = htons(ICMP_SEQUENCE); // Sequence number.
+    icmpHeader.checksum = 0; // Checksum.
+    icmpHeader.checksum = htons(computeChecksum(&icmpHeader, sizeof(icmpHeader))); // Calculate checksum.
 
-    // Send the packet using pcap_inject.
-    cout << "***Pinging " << destination << "..." << endl;
-    if (pcap_inject(context.sendSession, myPacket, sizeof(myPacket)) == -1)
+    //Construct the complete Ethernet frame.
+    constexpr std::size_t packetLength = sizeof(ethernet) + sizeof(ipHeader) + sizeof(icmpHeader);
+    std::array<std::uint8_t, packetLength> packet{};
+    std::memcpy(packet.data(), &ethernet, sizeof(ethernet));
+    std::memcpy(packet.data() + sizeof(ethernet), &ipHeader, sizeof(ipHeader));
+    std::memcpy(packet.data() + sizeof(ethernet) + sizeof(ipHeader), &icmpHeader, sizeof(icmpHeader));
+
+    //Transmit the ICMP request.
+    std::cout << "[INFO] Pinging " << destination << "...\n";
+    const int sent = pcap_inject(context.sendSession, packet.data(), packet.size());
+    if ((sent < 0) || (static_cast<std::size_t>(sent) != packet.size()))
     {
-        cout << "[ERROR] pcap_inject(): " << pcap_geterr(context.sendSession) << endl;
+        std::cerr << "[ERROR] ICMP injection failed: "
+                  << pcap_geterr(context.sendSession)
+                  << '\n';
         return false;
     }
 
-    // capture: dispatch a small number of packets. context.result will be set in the callBack.
-    int captured = pcap_dispatch(context.captureSession, 50, callBack, reinterpret_cast<u_char *>(&context));
+    //Wait for a matching ICMP Echo reply.
+    const int captured = pcap_dispatch(context.captureSession, 50, callBack, reinterpret_cast<u_char *>(&context));
     if (captured == -1)
     {
-        cout << "[ERROR] pcap_dispatch(): " << pcap_geterr(context.captureSession) << endl;
+        std::cerr << "[ERROR] ICMP capture failed: "
+                  << pcap_geterr(context.captureSession) << '\n';
         return false;
     }
 
-    // Check the result after capturing packets.
+    //Check the result after capturing packets.
     if (context.result)
     {
-        cout << "Destination " << destination << " is active!" << endl;
-        result = true;
-    }
-    else
-    {
-        cout << "Host " << destination << " is inactive." << endl;
+        std::cout << "[OK] " << destination << " is active!\n";
+        return true;
     }
 
-    return result;
+    std::cout << "[INFO] " << destination << " did not respond.\n";
+
+    return false;
 }
 
 //****************************************************************************************
@@ -590,215 +593,458 @@ bool pingSweep(char (&destination)[16], CaptureContext & context)
  * @see `pingSweep` for more details on the pinging mechanism.
  */
 
-void getHosts(char (*hostList)[16], int &numHosts, CaptureContext & context)
+std::vector<std::string> getHosts(const IPv4Network & network, CaptureContext & context)
 {
-    const char base[] = "192.168.1.";
-    char destIP[16]{};
-    int hostCount = 0;
+    std::vector<std::string> hosts;
 
-    for (int i = 90; i <= 254; ++ i)
+    if ((!network.initialized) || (!context.interfaceInfo.initialized))
     {
-        intToCharArray(i, destIP);
+        return hosts;
+    }
 
-        //Build the full IP.
-        char fullIP[16];
-        snprintf(fullIP, sizeof(fullIP), "%s%s", base, destIP);
-        context.result = false;
+    hosts.reserve(std::min<std::size_t>(network.hostCount, MAX_HOSTS));
 
-        if (pingSweep(fullIP, context))
+    const std::uint32_t firstHost = ntohl(network.networkAddress.s_addr) + 1;
+    const std::uint32_t broadcast = ntohl(network.broadcastAddress.s_addr);
+    const std::uint32_t localAddress = ntohl(context.interfaceInfo.ipv4Address.s_addr);
+
+    for (std::uint32_t host = firstHost; ((host < broadcast) && (hosts.size() < MAX_HOSTS)); ++host)
+    {
+        //Never probe the selected interface's own address.
+        if (host == localAddress)
         {
-            if (hostCount < MAX_HOSTS)
+            continue;
+        }
+
+        in_addr candidate{};
+        candidate.s_addr = htonl(host);
+        char destination[INET_ADDRSTRLEN]{};
+
+        if (!inet_ntop(AF_INET, &candidate, destination, sizeof(destination)))
+        {
+            continue;
+        }
+
+        if (pingSweep(destination, context))
+        {
+            hosts.emplace_back(destination);
+        }
+
+        //Avoid overwhelming the local network...
+        std::this_thread::sleep_for(std::chrono::milliseconds(INTER_HOST_DELAY_MS));
+    }
+
+    return hosts;
+}
+
+//****************************************************************************************
+
+/**
+ * @brief Processes packets captured by `pcap_dispatch` during a network scan.
+ *
+ * This function is a callback invoked by `pcap_dispatch` for each captured packet.
+ * It processes the packet's metadata and raw data, performing any necessary analysis
+ * or validation. The callback is provided with a user-defined context for managing
+ * state or passing additional data.
+ *
+ * @param user       A user-defined data pointer passed by `pcap_dispatch`. In this
+ *                   implementation, it is a pointer to a `context` object that contains
+ *                   relevant state information for the network scan.
+ * @param header     A pointer to the packet header structure (`pcap_pkthdr`)
+ *                   containing metadata about the captured packet, such as its
+ *                   length, captured length, and timestamp.
+ * @param packet  A pointer to the raw packet data captured by `pcap_dispatch`.
+ *                   This includes the packet's payload and headers (e.g., Ethernet, IP, etc.).
+ *
+ * @pre  The `user`, `pkthdr`, and `capPacket` pointers must all be valid. The `user`
+ *       parameter must point to a properly initialized `context` object. The `packet`
+ *       buffer must contain at least `pkthdr->caplen` bytes.
+ * @post The captured packet is processed as defined by the implementation. Any
+ *       resulting data or state changes should be managed through the `context` object
+ *       or other defined structures.
+ *
+ * @note This function is called repeatedly by `pcap_dispatch` until either the
+ *       specified packet limit is reached or an error occurs.
+ */
+
+void callBack(u_char * user, const pcap_pkthdr * header, const u_char * packet)
+{
+    if ((!user) || (!packet))
+    {
+        return;
+    }
+
+    auto * context = reinterpret_cast<CaptureContext *>(user);
+    ethhdr ethernet{};
+
+    if (!extractEthernetHeader(packet, header, ethernet))
+    {
+        return;
+    }
+
+    if (ntohs(ethernet.h_proto) != ETH_P_IP)
+    {
+        return;
+    }
+
+    constexpr std::size_t ipOffset = ETHERNET_HEADER_LENGTH;
+
+    if (!hasPacketBytes(header, ipOffset + IPV4_MIN_HEADER_LENGTH))
+    {
+        return;
+    }
+
+    //Read the IPv4 header without assuming packet alignment.
+    const std::uint8_t versionAndLength = packet[ipOffset];
+    const std::uint8_t version = versionAndLength >> 4;
+    const std::size_t ipHeaderLength = static_cast<std::size_t>(versionAndLength & 0x0Fu) * 4;
+
+    if ((version != 4) || (ipHeaderLength < IPV4_MIN_HEADER_LENGTH) || (!hasPacketBytes(header, ipOffset + ipHeaderLength)))
+    {
+        return;
+    }
+
+    ip ipHeader{};
+    std::memcpy(&ipHeader, packet + ipOffset, sizeof(ipHeader));
+
+    const std::uint16_t totalLength = ntohs(ipHeader.ip_len);
+
+    if ((totalLength < ipHeaderLength + ICMP_HEADER_LENGTH) || (!hasPacketBytes(header, ipOffset + totalLength)))
+    {
+        return;
+    }
+
+    if ((ipHeader.ip_p != IPPROTO_ICMP) || ((ntohs(ipHeader.ip_off)) & (IP_MF | IP_OFFMASK)) != 0)
+    {
+        return;
+    }
+
+    //Match the expected destination and source addresses.
+    if ((ipHeader.ip_src.s_addr != context->destination.s_addr) || (ipHeader.ip_dst.s_addr != context->interfaceInfo.ipv4Address.s_addr))
+    {
+        return;
+    }
+
+    icmphdr icmpHeader{};
+    std::memcpy(&icmpHeader, packet + ipOffset + ipHeaderLength, sizeof(icmpHeader));
+
+    if ((icmpHeader.type != ICMP_ECHOREPLY) || (icmpHeader.code != 0) || (icmpHeader.un.echo.id != htons(ICMP_IDENTIFIER)) || (icmpHeader.un.echo.sequence != htons(ICMP_SEQUENCE)))
+    {
+        return;
+    }
+
+    char source[INET_ADDRSTRLEN]{};
+
+    if (!inet_ntop(AF_INET, &ipHeader.ip_src, source, sizeof(source)))
+    {
+        return;
+    }
+
+    //Uncomment line below for debugging purposes:
+    //cout << "Captured packet from: " << sourceStr << " to " << destStr << endl;
+
+    std::cout << "[INFO] ICMP reply received from " << source << '\n';
+    context->result = true;
+
+    if (context->captureSession)
+    {
+        pcap_breakloop(context->captureSession);
+    }
+}
+
+//****************************************************************************************
+
+#pragma pack(push, 1)
+struct ArpHeader
+{
+    std::uint16_t hardwareType; //Hardware type (1 = Ethernet).
+    std::uint16_t protocolType; //Protocol type (0x0800 = IPv4).
+
+    std::uint8_t hardwareLength; //Hardware size (6).
+    std::uint8_t protocolLength; //Protocol size (4).
+
+    std::uint16_t operation; //Opcode (1 = request, 2 = reply).
+
+    std::array<std::uint8_t, MAC_ADDRESS_LENGTH> senderHardwareAddress; //Sender hardware address.
+    std::array<std::uint8_t, 4> senderProtocolAddress; //Sender protocol address.
+    std::array<std::uint8_t, MAC_ADDRESS_LENGTH> targetHardwareAddress; //Target hardware address.
+    std::array<std::uint8_t, 4> targetProtocolAddress; //Target protocol address.
+};
+#pragma pack(pop)
+static_assert(sizeof(ArpHeader) == 28, "Unexpected ARP header size!");
+
+struct ArpResolveContext
+{
+    in_addr_t targetAddress = 0; //Network-order 32-bit.
+    in_addr_t localAddress = 0;
+    std::array<std::uint8_t, MAC_ADDRESS_LENGTH> * outMac = nullptr; //Pointer to 6-byte output buffer.
+    bool found = false;
+};
+
+/**
+ * @brief Callback function invoked by libpcap for each captured packet.
+ *
+ * This function inspects incoming packets, filters for ARP replies,
+ * and checks whether the sender protocol address (SPA) matches the
+ * current target host being resolved. If a match is found, it copies
+ * the sender hardware address (SHA) into the CaptureContext result field
+ * and marks the resolution as complete.
+ *
+ * @param user       A pointer to a CaptureContext structure containing
+ *                   session data and the expected target address.
+ * @param header     The pcap_pkthdr structure containing packet metadata.
+ * @param packet     The raw packet data captured by libpcap.
+ *
+ * @pre  The CaptureContext pointer (user) must be non-null and initalized.
+ * @pre The pcap capture session must have an active filter for ARP or ICMP.
+ *
+ * @post If an ARP reply matches the target IP, the target's MAC address
+ *       is stored in context->result, and context->resolved is set to true.
+ *
+ * @note This function ignores all non-ARP packets and mismatched ARP replies.
+ * @note Uses memcpy() to safely extract the sender protocol address (SPA).
+ */
+
+void arpCallBack(u_char * user, const pcap_pkthdr * header, const u_char * packet)
+{
+    if ((!user) || (!packet))
+    {
+        return;
+    }
+
+    auto * context = reinterpret_cast<ArpResolveContext *>(user);
+    ethhdr ethernet{};
+
+    if (!extractEthernetHeader(packet, header, ethernet))
+    {
+        return;
+    }
+
+    //Check ethertype == ARP.
+    if (ntohs(ethernet.h_proto) != ETH_P_ARP)
+    {
+        return;
+    }
+
+    constexpr std::size_t arpOffset = ETHERNET_HEADER_LENGTH;
+    if (!hasPacketBytes(header, arpOffset + sizeof(ArpHeader)))
+    {
+        return;
+    }
+
+    ArpHeader arp{};
+    std::memcpy(&arp, packet + arpOffset, sizeof(arp));
+
+    //Check it's an ARP reply.
+    if ((ntohs(arp.hardwareType) != ARP_HARDWARE_ETHERNET) || (ntohs(arp.protocolType) != ARP_PROTOCOL_IPV4) || (arp.hardwareLength != MAC_ADDRESS_LENGTH) || (arp.protocolLength != 4) || (ntohs(arp.operation) != ARP_REPLY))
+    {
+        return;
+    }
+
+    //The sender protocol address (SPA) identifies the host
+    //that owns the returned hardware address (SHA).
+    in_addr_t senderAddress = 0;
+    in_addr_t targetAddress = 0;
+    std::memcpy(&senderAddress, arp.senderProtocolAddress.data(), sizeof(senderAddress));
+    std::memcpy(&targetAddress, arp.targetProtocolAddress.data(), sizeof(targetAddress));
+
+    if ((senderAddress != context->targetAddress) || (targetAddress != context->localAddress) || ((!context->outMac)))
+    {
+        return;
+    }
+
+    //Found it: copy sender hardware address (sha) to out_mac.
+    *context->outMac = arp.senderHardwareAddress;
+    context->found = true;
+}
+
+/**
+ * @brief Resolves the MAC address of a given IPv4 host using ARP requests.
+ *
+ * This function sends an ARP request targeting the specified IPv4 address
+ * and waits for a reply within a given timeout. It captures incoming ARP
+ * responses via pcap and uses arpCallBack() to process them. On success,
+ * the target host's MAC address is written into the provided buffer.
+ *
+ * @param targetIP   The IPv4 address (in network byte order) to resolve.
+ * @param context    A reference to a CaptureContext structure containing both
+ *                   the send and capture sessions and the target IP address.
+ * @param outMac    Output buffer (6 bytes) to receive the resolved MAC address.
+ * @param timeout_ms
+ *
+ * @return true if the MAC address was successfully resolved; false otherwise.
+ *
+ * @pre context.captureSession and context.sendSession must both be valid
+ *      pcap_t * handles opened on the same network interface.
+ * @pre targetIP must be within the same subnet as the capture interface.
+ *
+ * @post On success, targetMAC contains the hardware address corresponding
+ *       to targetIP, and context.result is updated with the same value.
+ *
+ * @note This function performs direct ARP resolution and does not rely on
+ *       the system ARP cache. It uses pcap_inject() for sending raw packets.
+ * @note Timeouts or missing responses will result in a false return value.
+ */
+
+bool resolveMAC(const char * targetIP, CaptureContext & context, std::array<std::uint8_t, MAC_ADDRESS_LENGTH> & outMac, int timeout_ms)
+{
+    outMac = {};
+
+    if ((!targetIP) || (!context.sendSession) || (!context.captureSession) || (!context.interfaceInfo.initialized) || (timeout_ms <= 0))
+    {
+        return false;
+    }
+
+    in_addr targetAddress{};
+
+    //Prepare addresses.
+    if (inet_pton(AF_INET, targetIP, &targetAddress) != 1)
+    {
+        return false;
+    }
+
+    if (targetAddress.s_addr == context.interfaceInfo.ipv4Address.s_addr)
+    {
+        return false;
+    }
+
+    //Prepare the Ethernet header.
+    ethhdr ethernet{};
+    std::memset(ethernet.h_dest, 0xFF, MAC_ADDRESS_LENGTH);
+    std::memcpy(ethernet.h_source, context.interfaceInfo.macAddress.data(), MAC_ADDRESS_LENGTH);
+    ethernet.h_proto = htons(ETH_P_ARP);
+
+    //Prepare the ARP request.
+    ArpHeader arp{};
+    arp.hardwareType = htons(ARP_HARDWARE_ETHERNET);
+    arp.protocolType = htons(ARP_PROTOCOL_IPV4);
+    arp.hardwareLength = MAC_ADDRESS_LENGTH;
+    arp.protocolLength = 4;
+    arp.operation = htons(ARP_REQUEST);
+    std::copy(context.interfaceInfo.macAddress.begin(), context.interfaceInfo.macAddress.end(), arp.senderHardwareAddress.begin());
+    std::memcpy(arp.senderProtocolAddress.data(), &context.interfaceInfo.ipv4Address.s_addr, sizeof(context.interfaceInfo.ipv4Address.s_addr));
+    std::memcpy(arp.targetProtocolAddress.data(), &targetAddress.s_addr, sizeof(targetAddress.s_addr));
+
+    //Construct the complete Ethernet frame.
+    constexpr std::size_t packetLength = sizeof(ethernet) + sizeof(arp);
+    std::array<std::uint8_t, packetLength> packet{};
+    std::memcpy(packet.data(), &ethernet, sizeof(ethernet));
+    std::memcpy(packet.data() + sizeof(ethernet), &arp, sizeof(arp));
+
+    ArpResolveContext resolveContext{};
+    resolveContext.targetAddress = targetAddress.s_addr;
+    resolveContext.localAddress = context.interfaceInfo.ipv4Address.s_addr;
+    resolveContext.outMac = &outMac;
+
+    //A selectable descriptor allows us to enforce the requested timeout.
+    const int captureFd = pcap_get_selectable_fd(context.captureSession);
+
+    if (captureFd == -1)
+    {
+        std::cerr << "[ERROR] The capture session does not expose a selectable descriptor.\n";
+        return false;
+    }
+
+    char errorBuffer[PCAP_ERRBUF_SIZE]{};
+
+    if (pcap_setnonblock(context.captureSession, 1, errorBuffer) == -1)
+    {
+        std::cerr << "[ERROR] Could not enable non-blocking capture: "
+                  << errorBuffer << '\n';
+        return false;
+    }
+
+    PcapBlockingModeGuard blockingMode(context.captureSession);
+
+    const auto startTime = std::chrono::steady_clock::now();
+    const auto deadline = startTime + std::chrono::milliseconds(timeout_ms);
+    const auto retryTime = startTime + std::chrono::milliseconds(timeout_ms / ARP_ATTEMPTS);
+
+    bool requestSent = false;
+    bool retrySent = false;
+
+    while (!resolveContext.found)
+    {
+        const auto now = std::chrono::steady_clock::now();
+
+        if (now >= deadline)
+        {
+            break;
+        }
+
+        if ((!requestSent) || (!retrySent && now >= retryTime))
+        {
+            const int sent = pcap_inject(context.sendSession, packet.data(), packet.size());
+            if ((sent < 0) || (static_cast<std::size_t>(sent) != packet.size()))
             {
-                copyAddr(hostList, fullIP, hostCount);
-                ++ hostCount;
+                std::cerr << "[ERROR] ARP injection failed: "
+                          << pcap_geterr(context.sendSession)
+                          << '\n';
+                return false;
+            }
+
+            if (!requestSent)
+            {
+                requestSent = true;
             }
             else
             {
-                break;
+                retrySent = true;
             }
         }
-        //Pause to avoid flooding...
-        this_thread::sleep_for(chrono::milliseconds(50));
-    }
 
-    numHosts = hostCount;
-}
+        const auto currentTime = std::chrono::steady_clock::now();
+        const auto nextWakeTime = retrySent ? deadline : retryTime;
 
-//****************************************************************************************
+        const auto wakeTime = std::min(deadline, nextWakeTime);
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(wakeTime - currentTime).count();
 
-/**
- * @brief Filters out special characters from an IP address or hostname string.
- *
- * This function processes the input string (`address`) and copies only alphanumeric
- * characters and periods (.) to the output string (`filtered`). It is primarily
- * used to sanitize user input or ensure compatibility with networking functions.
- *
- * @param address  A pointer to the null-terminated input string containing the
- *                 IP address or hostname to be filtered.
- * @param filtered A pointer to the null-terminated output string where the
- *                 sanitized result will be stored. The caller must ensure that
- *                 the buffer is large enough to hold the filtered output.
- *
- * @pre  `address` must point to a valid, null-terminated string. `filtered` must
- *       point to a buffer with sufficient capacity to store the sanitized output.
- * @post The `filtered` string contains a sanitized version of the `address`, with
- *       all special characters removed except for alphanumeric characters and periods.
- *
- * @note This function is typically used to clean input strings before further
- *       processing or validation. Characters not matching the allowed criteria
- *       are excluded from the output.
- */
+        const int waitTime = static_cast<int>(std::max<std::int64_t>(1, remaining));
 
-void filterSpecialChars(const char * address, char * filtered) noexcept
-{
-    int index = 0;
+        pollfd descriptor{};
+        descriptor.fd = captureFd;
+        descriptor.events = POLLIN;
+        const int pollResult = poll(&descriptor, 1, waitTime);
 
-    for (int i = 0; address[i] != '\0'; ++ i)
-    {
-        if ( (isdigit(static_cast<unsigned char>(address[i])) || (address[i] == '.') ))
+        if (pollResult == -1)
         {
-            filtered[index ++] = address[i];
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            std::cerr << "[ERROR] ARP polling failed: "
+                      << std::strerror(errno)
+                      << '\n';
+            return false;
+        }
+
+        if (pollResult == 0)
+        {
+            continue;
+        }
+
+        if ((descriptor.revents) & ((POLLERR | POLLNVAL)))
+        {
+            std::cerr << "[ERROR] ARP capture descriptor reported an error.\n";
+            return false;
+        }
+
+        if ((descriptor.revents) & ((POLLIN | POLLHUP)))
+        {
+            const int captured = pcap_dispatch(context.captureSession, -1, arpCallBack, reinterpret_cast<u_char*>(&resolveContext));
+
+            if (captured == -1)
+            {
+                std::cerr << "[ERROR] ARP capture failed: "
+                          << pcap_geterr(context.captureSession)
+                          << '\n';
+                return false;
+            }
         }
     }
 
-    filtered[index] = '\0';
-}
-
-//****************************************************************************************
-
-/**
- * @brief Validates if a given string is a valid IPv4 address.
- *
- * This function checks whether the input string (`address`) conforms to the standard
- * IPv4 address format, consisting of four octets (each between 0 and 255) separated by periods.
- * It performs basic checks for the correct number of octets and ensures each octet is within the valid range.
- *
- * @param address A pointer to the null-terminated string representing the IP address to be validated.
- *
- * @return `true` if the `address` is a valid IPv4 address, otherwise `false`.
- *
- * @pre  `address` must point to a valid, null-terminated string.
- * @post The function returns `true` if the string is a valid IPv4 address, or `false` otherwise.
- *
- * @note This function performs a basic validation of the IPv4 format but does not
- *       handle edge cases like addresses with leading zeros or malformed segments.
- */
-
-bool isValidIPAddress(const char* address) noexcept
-{
-    if ( !address )
-    {
-        return false;
-    }
-
-    sockaddr_in sa{};
-    return inet_pton(AF_INET, address, &(sa.sin_addr)) == 1;
-}
-
-//****************************************************************************************
-
-/**
- * @brief Checks if a given IP address is present in a list of hosts.
- *
- * This function iterates through a list of IP addresses (`hostList`) and checks if the
- * specified IP address (`address`) is present in the list. The comparison is done by
- * checking if the `address` matches any entry in the list of size `listSize`.
- *
- * @param address   A pointer to the null-terminated string representing the IP address to check.
- * @param hostList  A pointer to a 2D character array where each row (16 bytes) stores a null-terminated
- *                  IP address. The list contains up to `listSize` entries.
- * @param listSize  The size of the `hostList`, representing the number of IP addresses stored in the list.
- *
- * @return `true` if the `address` is found in the `hostList`, otherwise `false`.
- *
- * @pre  `address` must point to a valid, null-terminated string representing an IP address.
- *       `hostList` must be a valid pointer to an array of IP addresses, and `listSize` must
- *       be a non-negative integer representing the number of elements in the list.
- * @post The function returns `true` if the address is found in the list, or `false` if not.
- *
- * @note This function performs a direct comparison of the address string with each entry in the list.
- *       It assumes that all IP addresses in `hostList` are valid and formatted correctly.
- */
-
-bool inList(const char * address, char (*hostList)[16], int listSize) noexcept
-{
-    if ( ! address)
-    {
-        return false;
-    }
-
-    for (int i = 0; i < listSize; ++ i)
-    {
-        if (strcmp(address, hostList[i]) == 0)
-        {
-            return true; //Return true if the host is already in the list...
-        }
-    }
-
-    return false;
-}
-
-//****************************************************************************************
-
-/**
- * @brief Displays the list of active hosts.
- *
- * This function iterates through the `hostList` and displays the IP addresses of all
- * active hosts stored in the list. It is typically used for debugging or presenting the
- * results of a network scan.
- *
- * @param hostList A pointer to a 2D character array where each row (16 bytes) stores a
- *                 null-terminated IP address. The list contains up to `numHosts` entries.
- * @param numHosts The number of active hosts in the `hostList` to be displayed.
- *
- * @pre  `hostList` must be a valid pointer to an array of IP addresses, and `numHosts`
- *       must be a non-negative integer representing the number of hosts to display.
- * @post The function prints each IP address in the list to the console.
- *
- * @note This function assumes that each entry in the `hostList` is a valid, null-terminated IP address.
- */
-
-void displayHostList(char (*hostList)[16], int numHosts) noexcept
-{
-    cout << "\nActive Hosts (" << numHosts << "):\n";
-
-    for (int i = 0; i < numHosts; ++ i)
-    {
-        cout << i + 1 << ". " << hostList[i] << '\n';
-    }
-
-    cout << "---------------------------------\n";
-}
-
-//****************************************************************************************
-
-/**
- * @brief Opens the network interface for packet capture.
- *
- * This function attempts to open a network interface for packet capture using
- * `pcap_open_live`. It configures the capture session with a buffer size (`BUFSIZ`), enabling
- * promiscuous mode and setting a timeout of 1000ms. If the interface cannot be opened, an error message
- * is displayed.
- *
- * @pre The network interface must exist and be available for capture.
- * @post A packet capture session is opened if successful, or an error message is printed if failed.
- *
- * @note The interface "enp34s0" is hardcoded in this function. Modify the string if a different interface is needed.
- */
-
-void openNetworkInterface()
-{
-    char errors [PCAP_ERRBUF_SIZE];
-    pcap_t * session = pcap_open_live("enp34s0", BUFSIZ, 1, 1000, errors);
-
-    if ( ! session)
-    {
-        cerr << "[ERROR] openNetworkInterface(): " << errors << endl;
-    }
-    else
-    {
-        pcap_close(session);
-    }
+    return resolveContext.found;
 }
 
 //****************************************************************************************
@@ -821,20 +1067,50 @@ void openNetworkInterface()
  * @note The function assumes the packet is an Ethernet frame containing an IPv4 header.
  */
 
-void extractDeviceInfo(const u_char * packet, char (&source)[16], char(&destination)[16])
+bool extractDeviceInfo(const u_char * packet, std::size_t packetLength, char (&source)[IPV4_ADDRESS_LENGTH], char(&destination)[IPV4_ADDRESS_LENGTH]) noexcept
 {
+    constexpr std::size_t ipOffset = ETHERNET_HEADER_LENGTH;
+    source[0] = '\0';
+    destination[0] = '\0';
+
     //Extract device information from the packet...(IPs, MACs)
-    if ( ! packet)
+    if ((!packet) || (packetLength < ipOffset + IPV4_MIN_HEADER_LENGTH))
     {
-        source[0] = destination[0] = '\0';
-        return;
+        return false;
     }
 
-    //Assuming IPv4 packet structure...
-    const auto * ipHeader = reinterpret_cast<const ip*>(packet + 14); //Assuming Ethernet frame...
+    ethhdr ethernet{};
+    std::memcpy(&ethernet, packet, sizeof(ethernet));
+    if (ntohs(ethernet.h_proto) != ETH_P_IP)
+    {
+        return false;
+    }
 
-    inet_ntop(AF_INET, &ipHeader->ip_src, source, INET_ADDRSTRLEN);
-    inet_ntop(AF_INET, &ipHeader->ip_dst, destination, INET_ADDRSTRLEN);
+    const std::uint8_t versionAndLength = packet[ipOffset];
+    const std::uint8_t version = versionAndLength >> 4;
+    const std::size_t headerLength = static_cast<std::size_t>(versionAndLength & 0x0Fu) * 4;
+
+    if ((version !=4) || (headerLength < IPV4_MIN_HEADER_LENGTH) || (packetLength < ipOffset + headerLength))
+    {
+        return false;
+    }
+
+    ip ipHeader{};
+    std::memcpy(&ipHeader, packet + ipOffset, sizeof(ipHeader));
+    const std::size_t totalLength = ntohs(ipHeader.ip_len);
+    if ((totalLength < headerLength) || (packetLength < ipOffset + totalLength))
+    {
+        return false;
+    }
+
+    if ((!inet_ntop(AF_INET, &ipHeader.ip_src, source, IPV4_ADDRESS_LENGTH)) || (!inet_ntop(AF_INET, &ipHeader.ip_dst, destination, IPV4_ADDRESS_LENGTH)))
+    {
+        source[0] = '\0';
+        destination[0] = '\0';
+        return false;
+    }
+
+    return true;
 }
 
 //****************************************************************************************
