@@ -2,7 +2,7 @@
 //
 //    Filename:    networkScanner.cpp
 //    Author:      Kyle D. McColgan (Saint Louis, MO)
-//    Date:        9 November 2026
+//    Date:        22 December 2026
 //    Description: A simple C++17 libpcap-based host scanner.
 //
 //****************************************************************************************
@@ -64,9 +64,9 @@ int main(int argc, char * argv[])
               << "[INFO] Local IPv4: " << localAddress << '\n'
               << "[INFO] Local MAC: ";
 
-    for (int i = 0; i < MAC_ADDRESS_LENGTH; ++i)
+    for (std::size_t i = 0; i < MAC_ADDRESS_LENGTH; ++i)
     {
-        std::printf("%02X%s", interfaceInfo.macAddress[i], i < MAC_ADDRESS_LENGTH - 1 ? ":" : "");
+        std::printf("%02X%s", static_cast<unsigned int>(interfaceInfo.macAddress[i]), i + 1 < MAC_ADDRESS_LENGTH ? ":" : "");
     }
     std::cout << '\n';
 
