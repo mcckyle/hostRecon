@@ -272,7 +272,7 @@ TEST_CASE("IPv4 packet device information extraction")
     }
     SUBCASE("Rejects a non-IPv4 Ethernet frame")
     {
-        const std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
+        std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
         ethhdr ethernet{};
         std::memcpy(&ethernet, packet.data(), sizeof(ethernet));
         ethernet.h_proto = htons(ETH_P_ARP);
@@ -281,19 +281,19 @@ TEST_CASE("IPv4 packet device information extraction")
     }
     SUBCASE("Rejects an invalid IPv4 version")
     {
-        const std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
+        std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
         packet[ETHERNET_HEADER_LENGTH] = 0x65;
         CHECK_FALSE(extractDeviceInfo(packet.data(), packet.size(), source, destination));
     }
     SUBCASE("Rejects an invalid IPv4 header length")
     {
-        const std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
+        std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
         packet[ETHERNET_HEADER_LENGTH] = 0x44;
         CHECK_FALSE(extractDeviceInfo(packet.data(), packet.size(), source, destination));
     }
     SUBCASE("Rejects an IPv4 packet whose declared length exceeds the capture")
     {
-        const std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
+        std::vector<u_char> packet = makeIPv4Packet("192.168.1.10", "192.168.1.20");
         ip ipHeader{};
         std::memcpy(&ipHeader, packet.data() + ETHERNET_HEADER_LENGTH, sizeof(ipHeader));
         ipHeader.ip_len = htons(60);
