@@ -1,6 +1,6 @@
 #File name: CMakeLists.txt
 #Author: Kyle McColgan
-#Date: 1 December 2026
+#Date: 22 December 2026
 #Description: This file contains the build system config for hostRecon.
 
 cmake_minimum_required(VERSION 3.16)
@@ -23,7 +23,7 @@ add_library(hostReconLib src/hostReconLib.cpp) #Add the library that contains th
 add_library(hostRecon::Lib ALIAS hostReconLib)
 
 #Include directories.
-target_include_directories(hostReconLib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(hostReconLib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(hostReconLib PUBLIC PkgConfig::PCAP)
 target_compile_options(hostReconLib PRIVATE -Wall -Wextra -Wpedantic)
 
